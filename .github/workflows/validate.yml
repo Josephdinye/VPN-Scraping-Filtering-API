@@ -2,13 +2,21 @@ name: Global Node Validation API Sync
 
 on:
   schedule:
-    - cron: "*/30 * * * *" # Every 30 minutes
+    - cron: "7 */2 * * *" # Every 2 hours at :07 (avoids top-of-hour queue spikes)
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - "raw/**"
+      - "dist/**"
+      - "api/**"
 
 permissions:
   contents: write
+
+concurrency:
+  group: global-node-validation-sync
+  cancel-in-progress: true
 
 jobs:
   sweep-and-publish:
@@ -22,9 +30,10 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - run: |
+      - name: Install dependencies
+        run: |
           mkdir -p raw dist api
           pip install -r requirements.txt
 
@@ -34,21 +43,31 @@ jobs:
       - name: Filter working only
         run: python validator.py
 
+      - name: Build API outputs
+        run: |
+          if [ -f publisher.py ]; then
+            python publisher.py
+          fi
+
       - name: Commit & Push
         run: |
           git config user.name "vpn-bot"
           git config user.email "bot@github.com"
-          git pull --rebase origin main || true
-          git add raw/ dist/ api/ || true
-          if [! -f dist/working.txt ]; then
+
+          if [ ! -f dist/working.txt ]; then
             echo "No working file"
             exit 0
           fi
-          WORKING=$(cat dist/working.txt | wc -l)
+
+          WORKING=$(wc -l < dist/working.txt | tr -d ' ')
           echo "Working: $WORKING nodes"
+
+          git add raw/ dist/ api/
           if git diff --staged --quiet; then
             echo "No changes - same nodes"
             exit 0
           fi
+
           git commit -m "auto: $WORKING working nodes $(date -u +'%Y-%m-%d %H:%M')"
-          git push
+          git pull --rebase -X ours origin main
+          git push origin main
