@@ -400,7 +400,7 @@ def validate_all() -> list[dict]:
         for ln in RAW_ALL.read_text(encoding="utf-8", errors="ignore").splitlines()
         if ln.strip().lower().startswith("vless://")
     ]
-        nodes = []
+    nodes = []
     seen_servers: set[tuple[str, int, str]] = set()
     for ln in lines:
         n = parse_line(ln)
