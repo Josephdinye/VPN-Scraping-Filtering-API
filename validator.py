@@ -29,14 +29,15 @@ DIST = ROOT / "dist"
 BIN_DIR = ROOT / "bin"
 VALIDATED_JSON = DIST / "validated.json"
 
-DEADLINE_SEC = 28 * 60
-MAX_PER_24 = 5
-TCP_PREFILTER_WORKERS = 256
-TCP_TIMEOUT = 2.0
-TEST_WORKERS = 10
-SITE_TIMEOUT = 6.0
-BURST_BYTES = 250_000
-IDLE_PAUSE_SEC = 3.5
+DEADLINE_SEC = 28 * 60       
+MAX_PER_24 = 3               
+TCP_PREFILTER_WORKERS = 512    
+TCP_TIMEOUT = 1.2            
+TEST_WORKERS = 40              
+SITE_TIMEOUT = 3.5             
+BURST_BYTES = 65_536          
+IDLE_PAUSE_SEC = 0.5           
+
 
 XRAY_GITHUB = "https://github.com/XTLS/Xray-core/releases/latest/download"
 
