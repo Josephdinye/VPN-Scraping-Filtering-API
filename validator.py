@@ -30,13 +30,13 @@ BIN_DIR = ROOT / "bin"
 VALIDATED_JSON = DIST / "validated.json"
 
 DEADLINE_SEC = 28 * 60       
-MAX_PER_24 = 3               
+MAX_PER_24 = 25               
 TCP_PREFILTER_WORKERS = 512    
-TCP_TIMEOUT = 1.2            
-TEST_WORKERS = 40              
-SITE_TIMEOUT = 3.5             
-BURST_BYTES = 65_536          
-IDLE_PAUSE_SEC = 0.5           
+TCP_TIMEOUT = 1.0            
+TEST_WORKERS = 25             
+SITE_TIMEOUT = 3.0            
+BURST_BYTES = 32_768         
+IDLE_PAUSE_SEC = 0.0          
 
 
 XRAY_GITHUB = "https://github.com/XTLS/Xray-core/releases/latest/download"
@@ -400,11 +400,15 @@ def validate_all() -> list[dict]:
         for ln in RAW_ALL.read_text(encoding="utf-8", errors="ignore").splitlines()
         if ln.strip().lower().startswith("vless://")
     ]
-    nodes = []
+        nodes = []
+    seen_servers: set[tuple[str, int, str]] = set()
     for ln in lines:
         n = parse_line(ln)
         if n:
-            nodes.append(n)
+            key = (n["host"], n["port"], n["uuid"])
+            if key not in seen_servers:
+                seen_servers.add(key)
+                nodes.append(n)
 
     nodes.sort(key=lambda n: (-n["score"], n["host"]))
     log(f"[val] candidates {len(nodes)}")
