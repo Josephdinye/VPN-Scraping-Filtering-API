@@ -30,7 +30,7 @@ BIN_DIR = ROOT / "bin"
 VALIDATED_JSON = DIST / "validated.json"
 
 DEADLINE_SEC = 28 * 60       
-MAX_PER_24 = 25               
+MAX_PER_24 = 100               
 TCP_PREFILTER_WORKERS = 512    
 TCP_TIMEOUT = 1.0            
 TEST_WORKERS = 25             
@@ -325,7 +325,7 @@ def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
         ok_burst, ms_burst, body = http_get_via_proxy(
             port,
             "https://speed.cloudflare.com/__down?bytes=300000",
-            timeout=12.0,
+            timeout=4.0,
             max_bytes=BURST_BYTES,
         )
         if not ok_burst and len(body) < 50_000:
