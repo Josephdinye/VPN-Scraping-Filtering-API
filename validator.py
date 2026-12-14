@@ -279,46 +279,20 @@ def free_port() -> int:
 
 
 def http_get_via_proxy(proxy_port: int, url: str, timeout: float, max_bytes: int | None = None) -> tuple[bool, int, bytes]:
-    """HTTP GET through local Xray HTTP inbound. Returns (ok, ms, body)."""
-    import http.client
-    from urllib.parse import urlparse as up
-
-    u = up(url)
     t0 = time.perf_counter()
+    proxy = urllib.request.ProxyHandler({
+        "http": f"http://127.0.0.1:{proxy_port}",
+        "https": f"http://127.0.0.1:{proxy_port}",
+    })
+    opener = urllib.request.build_opener(proxy)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=timeout)
-        path = u.path or "/"
-        if u.query:
-            path += "?" + u.query
-        abs_url = f"{u.scheme}://{u.hostname}{path}"
-        conn.request(
-            "GET",
-            abs_url,
-            headers={
-                "Host": u.hostname or "",
-                "User-Agent": "Mozilla/5.0",
-                "Connection": "close",
-            },
-        )
-        resp = conn.getresponse()
-        chunks = []
-        total = 0
-        while True:
-            data = resp.read(8192)
-            if not data:
-                break
-            chunks.append(data)
-            total += len(data)
-            if max_bytes and total >= max_bytes:
-                break
-        body = b"".join(chunks)
-        ms = int((time.perf_counter() - t0) * 1000)
-        ok = 200 <= resp.status < 400
-        conn.close()
-        return ok, ms, body
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(max_bytes) if max_bytes else resp.read()
+            ms = int((time.perf_counter() - t0) * 1000)
+            return 200 <= resp.status < 400, ms, body
     except Exception:
         return False, -1, b""
-
 
 def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
     if time.time() > deadline:
