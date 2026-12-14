@@ -96,7 +96,7 @@ def ensure_xray() -> Path:
 
 def parse_line(uri: str) -> dict | None:
     try:
-        uri = uri.strip().split()[0]
+        uri = uri.strip()
         if not uri.lower().startswith("vless://"):
             return None
         without_hash = uri.split("#", 1)[0]
@@ -128,7 +128,7 @@ def parse_line(uri: str) -> dict | None:
         if net == "xhttp":
             score += 50
         elif net == "tcp":
-            score += 15
+            score += 60
         if "xtls-rprx-vision" in q("flow").lower():
             score += 30
 
