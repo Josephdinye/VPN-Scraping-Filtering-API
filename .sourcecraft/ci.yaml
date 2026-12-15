@@ -1,0 +1,51 @@
+on:
+  schedule:
+    - cron: "7 */2 * * *"
+  push:
+    - branches: ["main"]
+      paths-ignore:
+        - "raw/**"
+        - "dist/**"
+        - "api/**"
+
+workflows:
+  sweep-and-publish:
+    tasks:
+      - name: run-russian-sweep
+        cubes:
+          - name: validate-nodes
+            image: python:3.11-slim
+            env:
+              GH_TOKEN: ${{ secrets.GH_TOKEN }}
+            script:
+              - apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl unzip
+              - mkdir -p raw dist api
+              - pip install --no-cache-dir -r requirements.txt
+              - git pull --rebase https://x-access-token:${GH_TOKEN}@github.com main || true
+              - python scraper.py
+              - python validator.py
+              - |
+                if [ -f publisher.py ]; then
+                  python publisher.py
+                fi
+              - |
+                git config user.name "vpn-bot"
+                git config user.email "bot@sourcecraft.dev"
+
+                if [ ! -f dist/working.txt ]; then
+                  echo "No working file"
+                  exit 0
+                fi
+
+                WORKING=$(wc -l < dist/working.txt | tr -d ' ')
+                echo "Working: $WORKING nodes"
+
+                git add raw/ dist/ api/
+                if git diff --staged --quiet; then
+                  echo "No changes - same nodes"
+                  exit 0
+                fi
+
+                git commit -m "auto: $WORKING working nodes (RU) $(date -u +'%Y-%m-%d %H:%M')"
+                git pull --rebase -X ours https://x-access-token:${GH_TOKEN}@github.com main
+                git push https://x-access-token:${GH_TOKEN}@github.com HEAD:main
