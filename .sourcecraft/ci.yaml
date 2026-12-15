@@ -18,28 +18,45 @@ workflows:
             image: python:3.11-slim
             env:
               GH_TOKEN: ${{ secrets.GH_TOKEN }}
+              GH_REPO: Josephdinye/VPN-Scraping-Filtering-API
             script:
               - apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl unzip
               - mkdir -p raw dist api
               - pip install --no-cache-dir -r requirements.txt
-              - git pull --rebase https://x-access-token:${GH_TOKEN}@github.com main || true
-              - python scraper.py
-              - python validator.py
               - |
-                if [ -f publisher.py ]; then
-                  python publisher.py
+                set -e
+                REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
+
+                if [ ! -d .git ]; then
+                  echo "Cloning repo..."
+                  git clone "$REMOTE" .
+                else
+                  echo "Pulling latest..."
+                  git pull --rebase "$REMOTE" main || true
                 fi
-              - |
+
                 git config user.name "vpn-bot"
                 git config user.email "bot@sourcecraft.dev"
+                git config pull.rebase true
+              - python scraper.py
+              - python validator.py
+              - python publisher.py
+              - |
+                set -e
+                REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
 
                 if [ ! -f dist/working.txt ]; then
-                  echo "No working file"
+                  echo "No working file - nothing to publish"
                   exit 0
                 fi
 
                 WORKING=$(wc -l < dist/working.txt | tr -d ' ')
                 echo "Working: $WORKING nodes"
+
+                if [ "$WORKING" = "0" ]; then
+                  echo "0 working nodes - skipping push to avoid wiping good data"
+                  exit 0
+                fi
 
                 git add raw/ dist/ api/
                 if git diff --staged --quiet; then
@@ -48,5 +65,6 @@ workflows:
                 fi
 
                 git commit -m "auto: $WORKING working nodes (RU) $(date -u +'%Y-%m-%d %H:%M')"
-                git pull --rebase -X ours https://x-access-token:${GH_TOKEN}@github.com main
-                git push https://x-access-token:${GH_TOKEN}@github.com HEAD:main
+                git pull --rebase -X ours "$REMOTE" main || true
+                git push "$REMOTE" HEAD:main
+                echo "Pushed $WORKING nodes"
