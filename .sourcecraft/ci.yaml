@@ -1,12 +1,13 @@
 on:
   schedule:
-    - cron: "7 */2 * * *"
+    - workflows: [sweep-and-publish]
+      cron: "7 */2 * * *"
+      description: "Run Russian VLESS sweep every 2 hours"
   push:
-    - branches: ["main"]
-      paths-ignore:
-        - "raw/**"
-        - "dist/**"
-        - "api/**"
+    - workflows: [sweep-and-publish]
+      filter:
+        branches: ["main"]
+        paths: ["**", "!raw/**", "!dist/**", "!api/**"]
 
 workflows:
   sweep-and-publish:
