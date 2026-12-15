@@ -20,9 +20,17 @@ workflows:
               GH_TOKEN: ${{ secrets.GH_TOKEN }}
               GH_REPO: Josephdinye/VPN-Scraping-Filtering-API
             script:
-              - apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl unzip
+              - |
+                export DEBIAN_FRONTEND=noninteractive
+                export TERM=xterm
+                apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl unzip
               - mkdir -p raw dist api
               - pip install --no-cache-dir -r requirements.txt
+              - |
+                echo "=== RUNNER NETWORK INFO ==="
+                curl -s https://ipinfo.io/json || curl -s https://ifconfig.me/all.json
+                echo ""
+                echo "=== END NETWORK INFO ==="
               - |
                 set -e
                 REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
