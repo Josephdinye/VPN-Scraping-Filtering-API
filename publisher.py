@@ -74,6 +74,7 @@ def publish() -> None:
             "score": evasion_rank(clean_uri),
             "subnet24": n.get("subnet24"),
             "sites_ok": n.get("sites_ok"),
+            "country": n.get("country"),
         })
 
     if not lines:
