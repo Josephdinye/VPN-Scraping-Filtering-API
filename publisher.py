@@ -21,9 +21,12 @@ INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
 CODE_RE = re.compile(r"^[A-Z]{2}$")
 
 
-def has_real_country(node: dict) -> bool:
+def clean_country(node: dict) -> str | None:
+    """Returns a valid 2 letter country code, or None when the country is unknown."""
     code = str(node.get("country") or "").strip().upper()
-    return bool(CODE_RE.match(code)) and code not in INVALID_CODES
+    if CODE_RE.match(code) and code not in INVALID_CODES:
+        return code
+    return None
 
 
 def evasion_rank(raw: str) -> int:
@@ -59,23 +62,21 @@ def publish() -> None:
         print("0 validated nodes — skipping overwrite to preserve existing dist/working.txt")
         return
 
-    # Never publish a node without a confirmed real country
-    before = len(nodes)
-    nodes = [n for n in nodes if has_real_country(n)]
-    if before != len(nodes):
-        print(f"Skipped {before - len(nodes)} nodes without a confirmed country")
-
     # Sort Reality + Vision + TCP first, then lowest latency
     nodes.sort(key=lambda n: (-evasion_rank(n.get("raw", "")), n.get("latency_ms") or 9999))
 
     lines = []
     api_nodes = []
+    unknown = 0
     for n in nodes:
         raw = (n.get("raw") or "").strip()
         if not raw.lower().startswith("vless://"):
             continue
         # Keep full URI including #fragment display names with spaces
         clean_uri = raw.splitlines()[0].strip()
+        code = clean_country(n)
+        if not code:
+            unknown += 1
         lines.append(clean_uri)
         api_nodes.append({
             "uri": clean_uri,
@@ -89,14 +90,17 @@ def publish() -> None:
             "score": evasion_rank(clean_uri),
             "subnet24": n.get("subnet24"),
             "sites_ok": n.get("sites_ok"),
-            "country": str(n.get("country")).upper(),
-            "flag": n.get("flag"),
+            "country": code,
+            "flag": n.get("flag") if code else None,
             "exit_ip": n.get("exit_ip"),
         })
 
     if not lines:
         print("No valid vless:// lines — skipping overwrite")
         return
+
+    if unknown:
+        print(f"{unknown} nodes published with their original label (country not confirmed)")
 
     WORKING_TXT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     payload = {
