@@ -6,7 +6,8 @@ validator.py — real Xray-core tunnel probe with burst + idle DPI check
 2. Burst 250 KB download → pause 3.5s → 2× concurrent generate_204 checks
 3. Cap 5 nodes per /24 subnet; deprioritize heavy VPS ASNs when possible
 4. Prefer xhttp over tcp; 28-minute hard deadline
-5. Real exit country detected through the tunnel (never XX; unresolved nodes are dropped)
+5. Real exit country detected through the tunnel. If a working node's country
+   cannot be confirmed, the node is still kept with its original label.
 """
 from __future__ import annotations
 
@@ -285,7 +286,7 @@ def _direct_fetch(url: str) -> str | None:
 
 
 def country_via_direct(ip: str | None) -> str | None:
-    """Fallback: geolocate the node's own IP with several providers."""
+    """Fallback: geolocate an IP with several providers."""
     if not ip:
         return None
     with _country_lock:
@@ -308,7 +309,7 @@ def country_via_direct(ip: str | None) -> str | None:
 
 
 def detect_country(proxy_port: int, node_ip: str | None) -> tuple[str, str, str | None] | None:
-    """Returns (code, flag, exit_ip) or None if no real country could be confirmed."""
+    """Returns (code, flag, exit_ip), or None if no real country could be confirmed."""
     code, exit_ip = country_via_tunnel(proxy_port)
     if not code:
         code = country_via_direct(exit_ip or node_ip)
@@ -516,19 +517,25 @@ def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
         node["latency_ms"] = min(latencies) if latencies else (ms_burst if ms_burst > 0 else 9999)
         node["sites_ok"] = passed
 
-        # Real exit country, detected through the live tunnel.
-        # If no real country can be confirmed, the node is dropped (never published as XX).
-        found = detect_country(port, node.get("ip") or resolve_ip(node["host"]))
-        if not found:
-            return None
-        code, flag, exit_ip = found
+        # The node is working from here on, so it is never dropped because of its country.
+        # Try to find the real exit country through the live tunnel.
+        try:
+            found = detect_country(port, node.get("ip") or resolve_ip(node["host"]))
+        except Exception:
+            found = None
 
-        base = node["raw"].split("#", 1)[0]
-        node["raw"] = f"{base}#{code} {flag} | {node['latency_ms']}ms"
-        node["country"] = code
-        node["flag"] = flag
-        if exit_ip:
-            node["exit_ip"] = exit_ip
+        if found:
+            code, flag, exit_ip = found
+            base = node["raw"].split("#", 1)[0]
+            node["raw"] = f"{base}#{code} {flag} | {node['latency_ms']}ms"
+            node["country"] = code
+            node["flag"] = flag
+            if exit_ip:
+                node["exit_ip"] = exit_ip
+        else:
+            # Country not confirmed: keep the node and its original label untouched.
+            node["country"] = None
+            node["flag"] = None
 
         return node
     except Exception:
@@ -623,7 +630,11 @@ def validate_all() -> list[dict]:
                 continue
             per24[sub] = per24.get(sub, 0) + 1
             working.append(res)
-            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res['country']}")
+            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res.get('country') or 'original label'}")
+
+    unknown = sum(1 for n in working if not n.get("country"))
+    if unknown:
+        log(f"[val] {unknown} working nodes kept with their original label (country not confirmed)")
 
     working.sort(key=lambda n: (-n["score"], n.get("latency_ms") or 99999))
     DIST.mkdir(parents=True, exist_ok=True)
