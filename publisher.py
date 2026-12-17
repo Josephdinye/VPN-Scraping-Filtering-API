@@ -5,6 +5,7 @@ publisher.py — export validated nodes for apps + subscription clients
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,6 +16,14 @@ VALIDATED = DIST / "validated.json"
 WORKING_JSON = DIST / "working.json"
 WORKING_TXT = DIST / "working.txt"
 NODES_JSON = API / "nodes.json"
+
+INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
+CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def has_real_country(node: dict) -> bool:
+    code = str(node.get("country") or "").strip().upper()
+    return bool(CODE_RE.match(code)) and code not in INVALID_CODES
 
 
 def evasion_rank(raw: str) -> int:
@@ -50,8 +59,14 @@ def publish() -> None:
         print("0 validated nodes — skipping overwrite to preserve existing dist/working.txt")
         return
 
+    # Never publish a node without a confirmed real country
+    before = len(nodes)
+    nodes = [n for n in nodes if has_real_country(n)]
+    if before != len(nodes):
+        print(f"Skipped {before - len(nodes)} nodes without a confirmed country")
+
     # Sort Reality + Vision + TCP first, then lowest latency
-    nodes.sort(key=lambda n: (-evasion_rank(n.get("raw", "")), n.get("latency_ms", 9999)))
+    nodes.sort(key=lambda n: (-evasion_rank(n.get("raw", "")), n.get("latency_ms") or 9999))
 
     lines = []
     api_nodes = []
@@ -74,7 +89,9 @@ def publish() -> None:
             "score": evasion_rank(clean_uri),
             "subnet24": n.get("subnet24"),
             "sites_ok": n.get("sites_ok"),
-            "country": n.get("country"),
+            "country": str(n.get("country")).upper(),
+            "flag": n.get("flag"),
+            "exit_ip": n.get("exit_ip"),
         })
 
     if not lines:
@@ -87,7 +104,7 @@ def publish() -> None:
         "count": len(api_nodes),
         "nodes": api_nodes,
     }
-    NODES_JSON.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    NODES_JSON.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     (DIST / "all.txt").write_text(WORKING_TXT.read_text(encoding="utf-8"), encoding="utf-8")
 
     print(f"Published {len(lines)} nodes -> {WORKING_TXT} & {NODES_JSON}")
