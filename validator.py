@@ -6,6 +6,7 @@ validator.py — real Xray-core tunnel probe with burst + idle DPI check
 2. Burst 250 KB download → pause 3.5s → 2× concurrent generate_204 checks
 3. Cap 5 nodes per /24 subnet; deprioritize heavy VPS ASNs when possible
 4. Prefer xhttp over tcp; 28-minute hard deadline
+5. Real exit country detected through the tunnel (never XX; unresolved nodes are dropped)
 """
 from __future__ import annotations
 
@@ -13,9 +14,11 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -29,17 +32,29 @@ DIST = ROOT / "dist"
 BIN_DIR = ROOT / "bin"
 VALIDATED_JSON = DIST / "validated.json"
 
-DEADLINE_SEC = 28 * 60       
-MAX_PER_24 = 100               
-TCP_PREFILTER_WORKERS = 512    
-TCP_TIMEOUT = 1.0            
-TEST_WORKERS = 25             
-SITE_TIMEOUT = 3.0            
-BURST_BYTES = 32_768         
-IDLE_PAUSE_SEC = 0.0          
+DEADLINE_SEC = 28 * 60
+MAX_PER_24 = 100
+TCP_PREFILTER_WORKERS = 512
+TCP_TIMEOUT = 1.0
+TEST_WORKERS = 25
+SITE_TIMEOUT = 3.0
+BURST_BYTES = 32_768
+IDLE_PAUSE_SEC = 0.0
 
+COUNTRY_TIMEOUT = 5.0
+COUNTRY_TUNNEL_ROUNDS = 2
+COUNTRY_DIRECT_ROUNDS = 2
 
 XRAY_GITHUB = "https://github.com/XTLS/Xray-core/releases/latest/download"
+
+INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
+CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+_country_cache: dict[str, str] = {}
+_country_lock = threading.Lock()
+_direct_lock = threading.Lock()
+_direct_last_call = 0.0
+DIRECT_MIN_GAP = 0.15
 
 
 def log(msg: str) -> None:
@@ -174,22 +189,137 @@ def tcp_ok(host: str, port: int, timeout: float = TCP_TIMEOUT) -> bool:
         return False
 
 
-def get_country(ip: str) -> tuple[str, str]:
-    """Returns (iso_code, flag_emoji) or ('XX', '') on failure"""
-    if not ip:
-        return "XX", ""
-    try:
-        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
-        with urllib.request.urlopen(url, timeout=3) as r:
-            data = json.loads(r.read().decode())
-            if data.get("status") == "success":
-                code = data["countryCode"].upper()
-                flag = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
-                return code, flag
-    except Exception:
-        pass
-    return "XX", ""
+# ───────────────────────── country detection ─────────────────────────
 
+def _valid_code(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if CODE_RE.match(code) and code not in INVALID_CODES:
+        return code
+    return None
+
+
+def code_to_flag(code: str) -> str:
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+
+
+def _parse_cf_trace(body: str) -> tuple[str | None, str | None]:
+    code = ip = None
+    for line in body.splitlines():
+        if line.startswith("loc="):
+            code = _valid_code(line[4:])
+        elif line.startswith("ip="):
+            ip = line[3:].strip()
+    return code, ip
+
+
+def _json_field(body: str, *keys: str) -> str | None:
+    try:
+        data = json.loads(body)
+    except Exception:
+        return None
+    for key in keys:
+        if isinstance(data, dict) and data.get(key):
+            return str(data[key])
+    return None
+
+
+# Providers queried THROUGH the tunnel. They report the exit IP's country.
+TUNNEL_PROVIDERS = [
+    ("https://www.cloudflare.com/cdn-cgi/trace", "cf"),
+    ("https://api.country.is/", "json:country"),
+    ("https://ipwho.is/", "json:country_code"),
+    ("https://ipinfo.io/country", "text"),
+    ("https://ipapi.co/country/", "text"),
+]
+
+# Providers queried DIRECTLY by IP. Fallback only (reports the entry IP country).
+DIRECT_PROVIDERS = [
+    ("https://api.country.is/{ip}", "json:country"),
+    ("https://ipwho.is/{ip}", "json:country_code"),
+    ("https://ipinfo.io/{ip}/country", "text"),
+    ("https://ipapi.co/{ip}/country/", "text"),
+    ("http://ip-api.com/json/{ip}?fields=status,countryCode", "json:countryCode"),
+]
+
+
+def _parse_provider(kind: str, body: str) -> tuple[str | None, str | None]:
+    if kind == "cf":
+        return _parse_cf_trace(body)
+    if kind == "text":
+        return _valid_code(body.strip()[:2] if len(body.strip()) <= 3 else None), None
+    if kind.startswith("json:"):
+        field = kind.split(":", 1)[1]
+        ip = _json_field(body, "ip", "query")
+        return _valid_code(_json_field(body, field)), ip
+    return None, None
+
+
+def country_via_tunnel(proxy_port: int) -> tuple[str | None, str | None]:
+    """Ask public services which country the tunnel exits from."""
+    for _ in range(COUNTRY_TUNNEL_ROUNDS):
+        for url, kind in TUNNEL_PROVIDERS:
+            ok, _ms, body = http_get_via_proxy(proxy_port, url, COUNTRY_TIMEOUT, max_bytes=4096)
+            if not ok or not body:
+                continue
+            code, ip = _parse_provider(kind, body.decode("utf-8", errors="ignore"))
+            if code:
+                return code, ip
+    return None, None
+
+
+def _direct_fetch(url: str) -> str | None:
+    global _direct_last_call
+    with _direct_lock:
+        wait = DIRECT_MIN_GAP - (time.time() - _direct_last_call)
+        if wait > 0:
+            time.sleep(wait)
+        _direct_last_call = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=COUNTRY_TIMEOUT) as r:
+            return r.read(4096).decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+
+
+def country_via_direct(ip: str | None) -> str | None:
+    """Fallback: geolocate the node's own IP with several providers."""
+    if not ip:
+        return None
+    with _country_lock:
+        cached = _country_cache.get(ip)
+    if cached:
+        return cached
+
+    for round_no in range(COUNTRY_DIRECT_ROUNDS):
+        for template, kind in DIRECT_PROVIDERS:
+            body = _direct_fetch(template.format(ip=ip))
+            if not body:
+                continue
+            code, _ = _parse_provider(kind, body)
+            if code:
+                with _country_lock:
+                    _country_cache[ip] = code
+                return code
+        time.sleep(0.5 * (round_no + 1))
+    return None
+
+
+def detect_country(proxy_port: int, node_ip: str | None) -> tuple[str, str, str | None] | None:
+    """Returns (code, flag, exit_ip) or None if no real country could be confirmed."""
+    code, exit_ip = country_via_tunnel(proxy_port)
+    if not code:
+        code = country_via_direct(exit_ip or node_ip)
+    if not code and exit_ip and node_ip and exit_ip != node_ip:
+        code = country_via_direct(node_ip)
+    if not code:
+        return None
+    return code, code_to_flag(code), exit_ip
+
+
+# ───────────────────────── xray config + probing ─────────────────────────
 
 def build_test_config(node: dict, local_port: int) -> dict:
     security = node["security"]
@@ -312,6 +442,7 @@ def http_get_via_proxy(proxy_port: int, url: str, timeout: float, max_bytes: int
     except Exception:
         return False, -1, b""
 
+
 def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
     if time.time() > deadline:
         return None
@@ -385,13 +516,19 @@ def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
         node["latency_ms"] = min(latencies) if latencies else (ms_burst if ms_burst > 0 else 9999)
         node["sites_ok"] = passed
 
-        # Resolve real country and rewrite the fragment
-        ip = node.get("ip") or resolve_ip(node["host"])
-        code, flag = get_country(ip)
+        # Real exit country, detected through the live tunnel.
+        # If no real country can be confirmed, the node is dropped (never published as XX).
+        found = detect_country(port, node.get("ip") or resolve_ip(node["host"]))
+        if not found:
+            return None
+        code, flag, exit_ip = found
+
         base = node["raw"].split("#", 1)[0]
-        new_remark = f"{code} {flag} | {node['latency_ms']}ms"
-        node["raw"] = f"{base}#{new_remark}"
+        node["raw"] = f"{base}#{code} {flag} | {node['latency_ms']}ms"
         node["country"] = code
+        node["flag"] = flag
+        if exit_ip:
+            node["exit_ip"] = exit_ip
 
         return node
     except Exception:
@@ -486,11 +623,11 @@ def validate_all() -> list[dict]:
                 continue
             per24[sub] = per24.get(sub, 0) + 1
             working.append(res)
-            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res.get('country', 'XX')}")
+            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res['country']}")
 
     working.sort(key=lambda n: (-n["score"], n.get("latency_ms") or 99999))
     DIST.mkdir(parents=True, exist_ok=True)
-    VALIDATED_JSON.write_text(json.dumps(working, indent=2), encoding="utf-8")
+    VALIDATED_JSON.write_text(json.dumps(working, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"[val] working {len(working)} → {VALIDATED_JSON}")
     return working
 
