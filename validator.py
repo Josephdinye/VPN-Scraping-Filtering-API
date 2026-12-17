@@ -174,6 +174,23 @@ def tcp_ok(host: str, port: int, timeout: float = TCP_TIMEOUT) -> bool:
         return False
 
 
+def get_country(ip: str) -> tuple[str, str]:
+    """Returns (iso_code, flag_emoji) or ('XX', '') on failure"""
+    if not ip:
+        return "XX", ""
+    try:
+        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
+        with urllib.request.urlopen(url, timeout=3) as r:
+            data = json.loads(r.read().decode())
+            if data.get("status") == "success":
+                code = data["countryCode"].upper()
+                flag = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+                return code, flag
+    except Exception:
+        pass
+    return "XX", ""
+
+
 def build_test_config(node: dict, local_port: int) -> dict:
     security = node["security"]
     network = node["type"]
@@ -367,6 +384,15 @@ def probe_node(xray_path: Path, node: dict, deadline: float) -> dict | None:
         node = dict(node)
         node["latency_ms"] = min(latencies) if latencies else (ms_burst if ms_burst > 0 else 9999)
         node["sites_ok"] = passed
+
+        # Resolve real country and rewrite the fragment
+        ip = node.get("ip") or resolve_ip(node["host"])
+        code, flag = get_country(ip)
+        base = node["raw"].split("#", 1)[0]
+        new_remark = f"{code} {flag} | {node['latency_ms']}ms"
+        node["raw"] = f"{base}#{new_remark}"
+        node["country"] = code
+
         return node
     except Exception:
         return None
@@ -460,7 +486,7 @@ def validate_all() -> list[dict]:
                 continue
             per24[sub] = per24.get(sub, 0) + 1
             working.append(res)
-            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms")
+            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res.get('country', 'XX')}")
 
     working.sort(key=lambda n: (-n["score"], n.get("latency_ms") or 99999))
     DIST.mkdir(parents=True, exist_ok=True)
