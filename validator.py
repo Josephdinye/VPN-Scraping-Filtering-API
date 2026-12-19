@@ -4,10 +4,12 @@ validator.py — real Xray-core tunnel probe with burst + idle DPI check
 
 1. Download XTLS/Xray-core binary if missing
 2. Burst 250 KB download → pause 3.5s → 2× concurrent generate_204 checks
-3. Cap 5 nodes per /24 subnet; deprioritize heavy VPS ASNs when possible
+3. Cap nodes per /24 subnet; deprioritize heavy VPS ASNs when possible
 4. Prefer xhttp over tcp; 28-minute hard deadline
 5. Real exit country detected through the tunnel. If a working node's country
    cannot be confirmed, the node is still kept with its original label.
+6. Nodes behind Cloudflare (by IP range or SNI/host) are tested last and listed last,
+   or dropped entirely when CF_MODE is "drop".
 """
 from __future__ import annotations
 
@@ -50,6 +52,23 @@ XRAY_GITHUB = "https://github.com/XTLS/Xray-core/releases/latest/download"
 
 INVALID_CODES = {"XX", "T1", "ZZ", "AA", "A1", "A2", "O1"}
 CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+# Cloudflare handling
+#   "deprioritize": Cloudflare nodes are tested and listed last (kept as a backup)
+#   "drop":         Cloudflare nodes are removed before testing
+CF_MODE = "deprioritize"
+CF_IPS_URL = "https://www.cloudflare.com/ips-v4"
+CF_FALLBACK_V4 = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+CF_DOMAINS = (
+    "cloudflare.com", "cloudflare.net", "cloudflare-dns.com", "cloudflare-ech.com",
+    "workers.dev", "pages.dev", "trycloudflare.com",
+)
+_cf_nets: list = []
 
 _country_cache: dict[str, str] = {}
 _country_lock = threading.Lock()
@@ -167,6 +186,7 @@ def parse_line(uri: str) -> dict | None:
             "score": score,
             "latency_ms": None,
             "subnet24": None,
+            "cloudflare": False,
         }
     except Exception:
         return None
@@ -188,6 +208,54 @@ def tcp_ok(host: str, port: int, timeout: float = TCP_TIMEOUT) -> bool:
             return True
     except Exception:
         return False
+
+
+# ───────────────────────── cloudflare detection ─────────────────────────
+
+def load_cloudflare_ranges() -> None:
+    """Download Cloudflare's current IPv4 ranges, falling back to the built in list."""
+    global _cf_nets
+    cidrs: list[str] = []
+    try:
+        req = urllib.request.Request(CF_IPS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cidrs = [ln.strip() for ln in r.read().decode("utf-8", errors="ignore").splitlines() if ln.strip()]
+    except Exception as e:
+        log(f"[cf] could not download ranges ({e}); using built in list")
+
+    if not cidrs:
+        cidrs = CF_FALLBACK_V4
+
+    nets = []
+    for c in cidrs:
+        try:
+            nets.append(ipaddress.ip_network(c, strict=False))
+        except ValueError:
+            continue
+    _cf_nets = nets
+
+
+def ip_is_cloudflare(ip: str | None) -> bool:
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in _cf_nets)
+
+
+def name_is_cloudflare(name: str | None) -> bool:
+    n = (name or "").lower().rstrip(".")
+    if not n:
+        return False
+    return any(n == d or n.endswith("." + d) for d in CF_DOMAINS)
+
+
+def node_is_cloudflare(node: dict) -> bool:
+    if name_is_cloudflare(node.get("sni")) or name_is_cloudflare(node.get("host")):
+        return True
+    return ip_is_cloudflare(node.get("ip"))
 
 
 # ───────────────────────── country detection ─────────────────────────
@@ -565,6 +633,7 @@ def validate_all() -> list[dict]:
         raise SystemExit(f"Missing {RAW_ALL} — run scraper.py first")
 
     xray = ensure_xray()
+    load_cloudflare_ranges()
     lines = [
         ln.strip()
         for ln in RAW_ALL.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -597,11 +666,20 @@ def validate_all() -> list[dict]:
                     ip = resolve_ip(n["host"])
                     n["ip"] = ip
                     n["subnet24"] = subnet24(ip) if ip else n["host"]
+                    n["cloudflare"] = node_is_cloudflare(n)
                     alive.append(n)
             except Exception:
                 pass
     log(f"[val] tcp alive {len(alive)}")
-    alive.sort(key=lambda n: (-n["score"], n.get("latency_ms") or 99999))
+
+    cf_count = sum(1 for n in alive if n["cloudflare"])
+    log(f"[val] {cf_count} of {len(alive)} alive nodes are behind Cloudflare (mode: {CF_MODE})")
+    if CF_MODE == "drop":
+        alive = [n for n in alive if not n["cloudflare"]]
+        log(f"[val] {len(alive)} left after removing Cloudflare nodes")
+
+    # Non Cloudflare first, then strongest score, then lowest latency
+    alive.sort(key=lambda n: (n["cloudflare"], -n["score"], n.get("latency_ms") or 99999))
 
     working: list[dict] = []
     per24: dict[str, int] = {}
@@ -630,13 +708,18 @@ def validate_all() -> list[dict]:
                 continue
             per24[sub] = per24.get(sub, 0) + 1
             working.append(res)
-            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res.get('country') or 'original label'}")
+            tag = " [CF]" if res.get("cloudflare") else ""
+            log(f"[PASS] {res.get('sni') or res['host']}  {res['type']}/{res['security']}  {res['latency_ms']}ms  {res.get('country') or 'original label'}{tag}")
 
     unknown = sum(1 for n in working if not n.get("country"))
     if unknown:
         log(f"[val] {unknown} working nodes kept with their original label (country not confirmed)")
 
-    working.sort(key=lambda n: (-n["score"], n.get("latency_ms") or 99999))
+    cf_working = sum(1 for n in working if n.get("cloudflare"))
+    if cf_working:
+        log(f"[val] {cf_working} working nodes are behind Cloudflare and were placed last")
+
+    working.sort(key=lambda n: (n.get("cloudflare", False), -n["score"], n.get("latency_ms") or 99999))
     DIST.mkdir(parents=True, exist_ok=True)
     VALIDATED_JSON.write_text(json.dumps(working, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"[val] working {len(working)} → {VALIDATED_JSON}")
