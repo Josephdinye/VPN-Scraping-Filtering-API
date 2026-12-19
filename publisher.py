@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 publisher.py — export validated nodes for apps + subscription clients
+Nodes behind Cloudflare are always listed after the others.
 """
 from __future__ import annotations
 
@@ -62,12 +63,17 @@ def publish() -> None:
         print("0 validated nodes — skipping overwrite to preserve existing dist/working.txt")
         return
 
-    # Sort Reality + Vision + TCP first, then lowest latency
-    nodes.sort(key=lambda n: (-evasion_rank(n.get("raw", "")), n.get("latency_ms") or 9999))
+    # Non Cloudflare first, then Reality + Vision + TCP, then lowest latency
+    nodes.sort(key=lambda n: (
+        bool(n.get("cloudflare")),
+        -evasion_rank(n.get("raw", "")),
+        n.get("latency_ms") or 9999,
+    ))
 
     lines = []
     api_nodes = []
     unknown = 0
+    cf_count = 0
     for n in nodes:
         raw = (n.get("raw") or "").strip()
         if not raw.lower().startswith("vless://"):
@@ -77,6 +83,9 @@ def publish() -> None:
         code = clean_country(n)
         if not code:
             unknown += 1
+        is_cf = bool(n.get("cloudflare"))
+        if is_cf:
+            cf_count += 1
         lines.append(clean_uri)
         api_nodes.append({
             "uri": clean_uri,
@@ -93,6 +102,7 @@ def publish() -> None:
             "country": code,
             "flag": n.get("flag") if code else None,
             "exit_ip": n.get("exit_ip"),
+            "cloudflare": is_cf,
         })
 
     if not lines:
@@ -101,6 +111,8 @@ def publish() -> None:
 
     if unknown:
         print(f"{unknown} nodes published with their original label (country not confirmed)")
+    if cf_count:
+        print(f"{cf_count} nodes are behind Cloudflare and were placed last")
 
     WORKING_TXT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     payload = {
