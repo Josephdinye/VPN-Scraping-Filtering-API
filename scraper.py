@@ -19,7 +19,6 @@ FEED_URLS = [
      "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/main/configs/28.1.txt",
     "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/main/configs/30.txt",
     "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
-    "https://raw.githubusercontent.com/ninjastrikers/Nexus-nodes/main/configs/all.txt",
 ]
 
 VLESS_RE = re.compile(r"vless://[^\s<>\"']+", re.IGNORECASE)
